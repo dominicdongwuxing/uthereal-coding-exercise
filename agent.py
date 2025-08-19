@@ -7,6 +7,7 @@ import math
 import random
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Protocol, Iterable
+import json
 
 # -----------------------------
 # Core types
@@ -88,9 +89,18 @@ class HeuristicPlanner(Planner):
         self, task: str, budget_usd: float, latency_s: Optional[float]
     ) -> Plan:
         # Very light heuristic: detect code/math by tokens; else generic reason+summarize
+        # A slight improvement detecting 1,digits AND math operators or 2, math words to decide if it's a math question
         contains_digits = any(ch.isdigit() for ch in task)
-        skill = "math" if contains_digits else "reason"
-        steps = [PlanStep(skill=skill, k_models=2, tier_hint=0, max_rounds=1)]
+        contains_ops = any(op in task for op in ("+", "-", "*", "/", "^", "=", "%"))
+        lower_text = task.lower()
+        contains_math_words = any(w in lower_text for w in [
+            "equation", "integral", "derivative", "matrix",
+            "probability", "algebra", "geometry"
+        ])
+        skill = "math" if (contains_digits and contains_ops) or contains_math_words else "reason"
+        # Make math question more deterministic and cheap: top K = 1
+        k_models = 1 if skill == "math" else 2
+        steps = [PlanStep(skill=skill, k_models=k_models, tier_hint=0, max_rounds=1)]
         return Plan(steps=steps, hard_budget_usd=budget_usd, hard_latency_s=latency_s)
 
 
@@ -305,12 +315,22 @@ class Agent:
     async def run(
         self, task: str, budget_usd: float, latency_s: Optional[float] = None
     ) -> RunTrace:
+        
+        # a helper function to extract the answer field from strict JSON; fallback to raw text
+        def _extract_answer(text: str) -> str:
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict) and isinstance(obj.get("answer", str)):
+                    return obj["answer"]
+            except Exception:
+                pass
+            return text
+        
         plan = await self.planner.make_plan(task, budget_usd, latency_s)
         budget = Budget(usd_left=plan.hard_budget_usd, deadline_s=plan.hard_latency_s)
         total_cost = 0.0
         total_lat = 0.0
         step_traces: List[StepTrace] = []
-        user_req = CallRequest(system="You are a helpful assistant.", user=task)
 
         for si, step in enumerate(plan.steps):
             names = self.router.pick_k(
@@ -318,7 +338,23 @@ class Agent:
             )
             # Debate (parallel)
             deb = Debate(self.adapters)
-            cand = await deb.run(names, user_req)
+            
+            # here ask the debaters to return a strict JSON structure 
+            sys = (
+                "You are careful reasoner. \n"
+                "Return ONLY strict JSON with the following fields:\n"
+                "answer: string (final concise answer),\n"
+                "claims: array of strings (your key statements that support the answer),\n"
+                "confidence: number in [0,1].\n"
+                "Example: {\"answer\":\"42\",\"claims\":[\"After calculation we get x=42\"],\"confidence\":0.8}"
+
+            )
+
+            # remember to lower the temperature for math otherwise keep the default
+            temp = 0 if step.skill == "math" else CallRequest.__dataclass_fields__["temperature"].default
+            step_req = CallRequest(system=sys, user=task, temperature=temp)
+            
+            cand = await deb.run(names, step_req)
             step_cost = sum(c.cost_usd for c in cand)
             step_lat = max((c.latency_s for c in cand), default=0.0)
             if not budget.allow(step_cost, step_lat):
@@ -336,8 +372,9 @@ class Agent:
             chosen = cand[j_idx]
 
             # Verifier (optionally one improve round)
+            chosen_answer = _extract_answer(chosen.text)
             ok, v_meta = await self.verifier.check(
-                task, chosen.text, {"skill": step.skill}
+                task, chosen_answer, {"skill": step.skill}
             )
             verified = ok
             if (not ok) and step.max_rounds > 0 and budget.usd_left > 0.0:
@@ -358,8 +395,9 @@ class Agent:
                 all_cand = [chosen] + cand2
                 j_idx2, j_meta2 = await self.judge.pick(task, all_cand)
                 chosen = all_cand[j_idx2]
+                chosen_answer2 = _extract_answer(chosen.text)
                 ok2, v_meta2 = await self.verifier.check(
-                    task, chosen.text, {"skill": step.skill, "round": 2}
+                    task, chosen_answer2, {"skill": step.skill, "round": 2}
                 )
                 verified = ok2
                 # merge judge/verifier meta
@@ -384,11 +422,11 @@ class Agent:
                 )
             )
 
-        final_text = (
-            step_traces[-1].candidates[step_traces[-1].chosen_idx].text
-            if step_traces
-            else ""
-        )
+        final_text = ""
+        if step_traces:
+            _chosen = step_traces[-1].candidates[step_traces[-1].chosen_idx]
+            final_text = _extract_answer(_chosen.text)
+
         return RunTrace(
             task=task,
             final_text=final_text,
